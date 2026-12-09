@@ -192,7 +192,7 @@ Give the certificate a minute, then test: `curl https://api.yourdomain.space/api
 ## Step 7: Deploy the website on Vercel
 
 1. Edit `vercel.json` and replace `api.YOURDOMAIN.space` with your real API hostname. Commit and push.
-2. On vercel.com: **Add New → Project →** import your GitHub repo. Leave the defaults (they come from `vercel.json`): build command `npm run build`, output directory `public`.
+2. On vercel.com: **Add New → Project →** import your GitHub repo. Leave the defaults (they come from `vercel.json`): build command `npm run build`, output directory `dist`. Set Framework Preset to **Other** if asked.
 3. Click **Deploy**. Open the Vercel URL and sign in with the user from Step 6.
 4. Optional custom domain, for example `app.yourdomain.space`: in Vercel → Settings → Domains add it, then in Namecheap add `CNAME app → cname.vercel-dns.com.`
 

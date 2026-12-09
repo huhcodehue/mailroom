@@ -3,4 +3,5 @@ node_modules
 server/.env
 server/data
 public/styles.css
+dist
 .vercel
