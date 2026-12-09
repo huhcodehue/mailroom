@@ -4,7 +4,8 @@
   "private": true,
   "description": "Mailroom - frontend (static, Tailwind CSS). The API lives in /server.",
   "scripts": {
-  "build": "tailwindcss -i ./src/input.css -o ./public/styles.css --minify"
+  "build": "node scripts/build.js",
+    "dev:css": "tailwindcss -i ./src/input.css -o ./public/styles.css --watch"
   },
   "devDependencies": {
     "tailwindcss": "^3.4.17"
