@@ -1,1 +1,18 @@
+# Copy to /etc/systemd/system/mailroom.service
+# Then: systemctl daemon-reload && systemctl enable --now mailroom
+[Unit]
+Description=Mailroom API
+After=network-online.target docker.service
+Wants=network-online.target
 
+[Service]
+Type=simple
+User=mailroom
+WorkingDirectory=/opt/mailroom/server
+ExecStart=/usr/bin/node src/index.js
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
