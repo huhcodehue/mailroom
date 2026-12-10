@@ -1,4 +1,4 @@
-/* Mailroom frontend: vanilla JS single-page app. All API calls go to /api (proxied to the VPS by Vercel). */
+/* Mailroom frontend: vanilla JS single-page app. All API calls go to /api. */
 (() => {
   'use strict';
 
