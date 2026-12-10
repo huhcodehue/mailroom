@@ -1,224 +1,298 @@
 # Mailroom
 
-Create hundreds of **receive-only mailboxes** on your own domain in one click, read what arrives in a web app, archive or delete them in bulk, and let read emails clean themselves up after 30 days.
+Create hundreds of **receive-only mailboxes** on your own domain in one click, read what arrives in a web app, archive or delete them in bulk, and let read emails delete themselves after 30 days.
+
+Everything runs on **one Contabo VPS**. GitHub only stores your code.
 
 ```
- You ──► Vercel (static site: HTML + Tailwind + JS)
-              │  /api/*  is proxied (same origin, so login cookies just work)
-              ▼
-        api.yourdomain.space  ──►  Contabo VPS
-                                    ├─ Mailcow (Docker)  ← real mail server, mailboxes live here
-                                    └─ Mailroom API (Node.js + SQLite)
-                                          • talks to Mailcow's admin API to create / delete mailboxes
-                                          • reads each mailbox over IMAP and stores new mail
-Namecheap = DNS only (points your domain at the VPS)
+                    Namecheap (DNS only)
+        afroraw.space  →  points at your VPS IP
+                              │
+              ┌───────────────▼────────────────────────┐
+              │ Contabo VPS                            │
+              │                                        │
+ Browser ───► │ Mailcow nginx (ports 80/443)           │
+ app.afroraw  │    └─► Mailroom (Node.js, port 3000)   │
+ .space       │          • serves the website          │
+              │          • /api  (login, generator…)   │
+              │          • talks to Mailcow's API      │
+ Other mail ─►│ Mailcow mail server (port 25, 993…)    │
+ servers      │    mail.afroraw.space  (mailboxes)     │
+              └────────────────────────────────────────┘
+GitHub (private repo) ──git pull──► VPS      (this is how you deploy updates)
 ```
 
-**Replace `yourdomain.space` with your real domain everywhere in this guide.** About 1 to 2 hours the first time.
+| Name | What it is |
+|---|---|
+| `mail.afroraw.space` | the mail server and Mailcow admin panel |
+| `app.afroraw.space`  | **your website** (login, generate, read mail) |
+| `you@afroraw.space`  | the addresses you generate |
+
+> I assumed the website address is `app.afroraw.space` (your domain is afroraw.space). If you want a different name, replace it everywhere in this guide **and** in `deploy/mailcow-app-nginx.conf`.
+
+Time needed: about 1 to 2 hours the first time.
 
 ---
 
 ## What you need
 
-- A domain on **Namecheap**
-- A **Contabo VPS** with Ubuntu 22.04 or 24.04, at least **4 GB RAM** (Mailcow needs it) and a few dozen GB of disk
-- A **GitHub** account and a **Vercel** account (free tier is fine)
-- A computer with SSH
+- Domain `afroraw.space` on **Namecheap**
+- A **Contabo VPS** running Ubuntu 22.04 or 24.04 with **at least 4 GB RAM** (Mailcow needs it) and enough disk for your mailboxes
+- A **GitHub** account
+- A way to SSH into the VPS (Terminal on Mac/Linux, or PowerShell on Windows)
+
+Throughout, `VPS_IP` means your server's IPv4 address from the Contabo welcome email.
 
 ---
 
-## Step 1: Prepare the VPS
+## Step 1: Put the code on GitHub
 
-SSH in (`ssh root@VPS_IP`) and run:
+1. On github.com, create a new **private** repository called `mailroom` (empty, no README).
+2. On your computer, unzip the project and run inside the `mailroom` folder:
+
+```bash
+git init
+git add .
+git commit -m "Mailroom"
+git branch -M main
+git remote add origin https://github.com/YOUR-USERNAME/mailroom.git
+git push -u origin main
+```
+
+`.gitignore` already keeps passwords (`.env`) and the database out of Git.
+
+---
+
+## Step 2: Add DNS records at Namecheap
+
+Namecheap → **Domain List** → **Manage** next to afroraw.space → **Advanced DNS**.
+
+First check:
+- **Nameservers** (Domain tab) is set to *Namecheap BasicDNS*.
+- **Mail Settings** (Advanced DNS tab) is **not** "Email Forwarding".
+- Delete the default parking records (the URL redirect and the `www` CNAME).
+
+Then add these records (in Namecheap, **Host** `@` means the root domain; never type the full domain in Host):
+
+| Type  | Host    | Value                                  | TTL |
+|-------|---------|----------------------------------------|-----|
+| A     | `mail`  | `VPS_IP`                               | Automatic |
+| A     | `app`   | `VPS_IP`                               | Automatic |
+| MX    | `@`     | `mail.afroraw.space.` (priority `10`)  | Automatic |
+| TXT   | `@`     | `v=spf1 mx -all`                       | Automatic |
+| TXT   | `_dmarc`| `v=DMARC1; p=none`                     | Automatic |
+| CNAME | `autodiscover` | `mail.afroraw.space.`           | Automatic |
+| CNAME | `autoconfig`   | `mail.afroraw.space.`           | Automatic |
+
+You will add one more record (DKIM) in Step 6. Nothing else is needed: **no `api` record**, because the website and API share `app.afroraw.space`.
+
+Check it worked (may take a few minutes), from your computer:
+
+```bash
+nslookup mail.afroraw.space
+nslookup app.afroraw.space
+nslookup -type=mx afroraw.space
+```
+
+---
+
+## Step 3: Prepare the VPS
+
+Connect: `ssh root@VPS_IP`, then:
 
 ```bash
 apt update && apt -y upgrade
 apt -y install git curl ufw build-essential python3 openssl
-curl -fsSL https://get.docker.com | sh          # installs Docker + Compose
-hostnamectl set-hostname mail.yourdomain.space  # Mailcow requires a proper FQDN
+curl -fsSL https://get.docker.com | sh        # installs Docker and Compose
+hostnamectl set-hostname mail.afroraw.space   # Mailcow needs a proper hostname
 
-# Firewall: SSH + mail + web. Port 3000 (the API) is only opened to Mailcow's Docker network.
+# Firewall: SSH, web, and mail ports. Port 3000 is open only to Mailcow's Docker network.
 ufw default deny incoming
-ufw allow 22,25,80,143,443,465,587,993,995,110,4190/tcp
+ufw allow 22,25,80,110,143,443,465,587,993,995,4190/tcp
 ufw allow from 172.22.1.0/24 to any port 3000 proto tcp
 ufw --force enable
 ```
 
 Contabo also has an optional firewall in its customer panel. If you use it, allow the same ports.
-Because Mailroom is **incoming only**, you do not need outbound port 25 (the one Contabo restricts) or reverse DNS for sending.
+
+Because Mailroom only **receives** mail, you do not need outbound port 25 (the one Contabo restricts) or reverse DNS.
 
 ---
 
-## Step 2: DNS records at Namecheap
-
-Namecheap → Domain List → **Manage** → **Advanced DNS**. Make sure **Nameservers** is set to *Namecheap BasicDNS*, and that *Mail Settings* is **not** set to Email Forwarding. Delete any default parking records, then add:
-
-| Type  | Host    | Value                              | Notes |
-|-------|---------|------------------------------------|-------|
-| A     | `mail`  | `VPS_IP`                           | mail server name |
-| A     | `api`   | `VPS_IP`                           | Mailroom API |
-| MX    | `@`     | `mail.yourdomain.space.` priority 10 | where incoming mail goes |
-| TXT   | `@`     | `v=spf1 mx -all`                   | |
-| TXT   | `_dmarc`| `v=DMARC1; p=none`                 | |
-| CNAME | `autodiscover` | `mail.yourdomain.space.`    | optional, for mail apps |
-| CNAME | `autoconfig`   | `mail.yourdomain.space.`    | optional |
-
-You will add the **DKIM** TXT record in Step 4. DNS usually updates within minutes; check with `dig MX yourdomain.space`.
-
----
-
-## Step 3: Install Mailcow
+## Step 4: Install Mailcow (the mail server)
 
 ```bash
 cd /opt
 git clone https://github.com/mailcow/mailcow-dockerized
 cd mailcow-dockerized
-./generate_config.sh        # enter mail.yourdomain.space when asked; choose the stable branch
+./generate_config.sh
+```
+
+When asked, enter the hostname `mail.afroraw.space`, your timezone, and choose the **master** (stable) branch. Then edit the config:
+
+```bash
 nano mailcow.conf
 ```
 
-In `mailcow.conf`, add or change this line so the certificate also covers your API name:
+Add this line (so Mailcow's HTTPS certificate also covers your website name):
 
 ```
-ADDITIONAL_SAN=api.yourdomain.space
+ADDITIONAL_SAN=app.afroraw.space
 ```
 
-Then start it:
+Save (Ctrl+O, Enter, Ctrl+X) and start Mailcow:
 
 ```bash
 docker compose pull
 docker compose up -d
 ```
 
-Wait a few minutes, then open `https://mail.yourdomain.space`. Log in as **admin** with the default password printed in Mailcow's docs (`moohoo`) and **change it immediately** (top right → Edit).
+Wait 3 to 5 minutes, then open **https://mail.afroraw.space** in your browser. Log in as `admin` with the default password from Mailcow's documentation (`moohoo`) and **change it immediately** (top right → Edit).
 
 ---
 
-## Step 4: Configure Mailcow for bulk mailboxes
+## Step 5: Configure Mailcow for bulk mailboxes
 
-In the Mailcow admin UI:
+In the Mailcow admin panel:
 
-1. **E-Mail → Configuration → Domains → Add domain** → `yourdomain.space`.
-   Set these limits, otherwise bulk creation stops after 10 mailboxes:
-   - **Max. possible mailboxes**: `1000` (or more)
-   - **Max. quota per mailbox (MiB)**: `100`
-   - **Domain quota (MiB)**: at least *mailboxes × per-mailbox quota* (for example 1000 × 25 = `25000`). Make sure your VPS disk can hold it.
-   - **Default mailbox quota**: `25`
-2. **DKIM**: on the same Domains page, open the domain's DKIM section, generate a 2048-bit key, and copy the TXT record to Namecheap (host `dkim._domainkey`).
-3. **System → Configuration → Access → API**:
-   - Tick **Activate API** with **read/write access**.
-   - In "Allow API access from these IPs" add your **VPS_IP** and `172.22.1.1` (comma or space separated).
-   - Copy the generated API key. You need it in Step 5.
-4. Check **System → Configuration → Options → Password policy**. Mailroom generates 24-character random passwords, so default rules pass.
+**A. Add your domain.** **E-Mail → Configuration → Domains → Add domain** → `afroraw.space`. Set the limits, otherwise creation stops after 10 mailboxes:
 
-Test the API from the VPS (should print JSON, not an error):
+| Setting | Value |
+|---|---|
+| Max. possible mailboxes | `1000` (or more) |
+| Default mailbox quota (MiB) | `25` |
+| Max. quota per mailbox (MiB) | `100` |
+| Domain quota (MiB) | at least *mailboxes × 25*, e.g. `25000` for 1000 mailboxes. Make sure your VPS disk can hold it. |
+
+**B. Create an API key.** **System → Configuration → Access → API**:
+1. Tick **Activate API** with **read/write** access.
+2. In **Allow API access from these IPs** enter `VPS_IP 172.22.1.1` (separated by a space).
+3. Click save, and **copy the API key**. You need it in Step 7.
+
+**C. Test the API** from the VPS (it should print JSON, not an error):
 
 ```bash
-curl -s -H "X-API-Key: YOUR_KEY" https://mail.yourdomain.space/api/v1/get/domain/all | head -c 300
+curl -s -H "X-API-Key: YOUR_API_KEY" https://mail.afroraw.space/api/v1/get/domain/all | head -c 300
 ```
 
 ---
 
-## Step 5: Put the code on GitHub
+## Step 6: Add the DKIM record
 
-On your computer, unzip this project, then:
+DKIM is a signature record. It is mainly for sending, but Mailcow expects it and some senders check it.
 
-```bash
-cd mailroom
-git init && git add . && git commit -m "Mailroom"
-# create an empty PRIVATE repo on github.com first, then:
-git remote add origin https://github.com/YOU/mailroom.git
-git branch -M main && git push -u origin main
-```
-
-`.gitignore` already keeps `.env` and the database out of Git. Keep the repository private.
+1. In Mailcow: **E-Mail → Configuration → Domains** → open `afroraw.space` → **DKIM**.
+2. Choose key length **2048** and click **Add**.
+3. Copy the TXT value it shows. In Namecheap add: Type **TXT**, Host `dkim._domainkey`, Value = the copied text.
 
 ---
 
-## Step 6: Run the API on the VPS
+## Step 7: Install Mailroom on the VPS
 
 ```bash
 # Node.js 20
-curl -fsSL https://deb.nodesource.com/setup_20.x | bash - && apt -y install nodejs
+curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
+apt -y install nodejs
 
+# A locked-down user to run the app
 useradd -r -m -s /usr/sbin/nologin mailroom
-git clone https://github.com/YOU/mailroom.git /opt/mailroom
+
+# Download your code. For a private repo, set up a deploy key first (see the tip below).
+git clone git@github.com:YOUR-USERNAME/mailroom.git /opt/mailroom
 cd /opt/mailroom/server
 npm install --omit=dev
 cp .env.example .env
 nano .env
 ```
 
-Fill in `.env`:
+> **Tip: access to a private repo.** On the VPS run `ssh-keygen -t ed25519 -N "" -f ~/.ssh/id_ed25519 && cat ~/.ssh/id_ed25519.pub`. On GitHub open your repo → **Settings → Deploy keys → Add deploy key**, paste the key and save (read-only is fine). Then run `ssh -T git@github.com` once and answer `yes`.
 
-| Setting | Value |
+Fill in `.env` (the domain names are already set to afroraw.space):
+
+| Setting | What to put |
 |---|---|
-| `SESSION_SECRET` | output of `openssl rand -hex 32` |
-| `ENCRYPTION_KEY` | another `openssl rand -hex 32` (**back it up**: it protects stored mailbox passwords; losing it means losing access to them) |
-| `MAIL_DOMAIN` | `yourdomain.space` |
-| `MAILCOW_URL` | `https://mail.yourdomain.space` |
-| `MAILCOW_API_KEY` | the key from Step 4 |
-| `IMAP_HOST` | `mail.yourdomain.space` |
+| `SESSION_SECRET` | run `openssl rand -hex 32` and paste the result |
+| `ENCRYPTION_KEY` | run `openssl rand -hex 32` again and paste a **different** result. **Back it up.** It encrypts the stored mailbox passwords, and losing it means losing them. |
+| `MAILCOW_API_KEY` | the API key from Step 5 |
 | `MAILBOX_QUOTA_MB` | `25` (must fit inside your Mailcow domain limits) |
 
-Create your login (there is no public sign-up, on purpose) and start the service:
+Then set permissions, create **your login**, and start the service. Note there is no public sign-up, on purpose:
 
 ```bash
-node scripts/user.js yourname 'a-long-password-here'
-chown -R mailroom:mailroom /opt/mailroom
+cd /opt/mailroom/server
+mkdir -p data
+chown mailroom:mailroom .env data && chmod 600 .env
+runuser -u mailroom -- node scripts/user.js yourname 'a-long-password-here'
+
 cp /opt/mailroom/deploy/mailroom.service /etc/systemd/system/
-systemctl daemon-reload && systemctl enable --now mailroom
-journalctl -u mailroom -f          # should say: Mailroom API listening on 0.0.0.0:3000
+systemctl daemon-reload
+systemctl enable --now mailroom
+journalctl -u mailroom -n 20 --no-pager
 ```
 
-Add more users any time with the same `node scripts/user.js` command. Running it for an existing name resets that password.
+The log should say `Mailroom API listening on 0.0.0.0:3000`. If it complains about a missing setting, fix `.env` and run `systemctl restart mailroom`.
 
-### Expose the API as `https://api.yourdomain.space`
+To add more users later, or reset a password, run the same `runuser -u mailroom -- node scripts/user.js name 'password'` command.
 
-Mailcow already owns ports 80 and 443, so we hook the API into Mailcow's own nginx:
+---
+
+## Step 8: Publish the site at app.afroraw.space
+
+Mailcow already owns ports 80 and 443, so we plug the website into Mailcow's own nginx:
 
 ```bash
-cp /opt/mailroom/deploy/mailcow-api-nginx.conf /opt/mailcow-dockerized/data/conf/nginx/api.conf
-nano /opt/mailcow-dockerized/data/conf/nginx/api.conf     # replace YOURDOMAIN
+cp /opt/mailroom/deploy/mailcow-app-nginx.conf /opt/mailcow-dockerized/data/conf/nginx/app.conf
 cd /opt/mailcow-dockerized
-docker compose up -d                                       # picks up ADDITIONAL_SAN
-docker compose restart acme-mailcow nginx-mailcow
+docker compose up -d                              # applies ADDITIONAL_SAN
+docker compose restart acme-mailcow               # requests the certificate for app.afroraw.space
+sleep 60
+docker compose restart nginx-mailcow
 ```
 
-Give the certificate a minute, then test: `curl https://api.yourdomain.space/api/health` → `{"ok":true}`.
+Test it:
+
+```bash
+curl https://app.afroraw.space/api/health
+```
+
+You should see `{"ok":true}`. Now open **https://app.afroraw.space** in your browser and sign in.
+
+If you get a certificate warning, wait a few minutes and check `docker compose logs acme-mailcow | tail -30`. The usual cause is that the `app` DNS record hasn't propagated yet.
 
 ---
 
-## Step 7: Deploy the website on Vercel
+## Step 9: Try it
 
-1. Edit `vercel.json` and replace `api.YOURDOMAIN.space` with your real API hostname. Commit and push.
-2. On vercel.com: **Add New → Project →** import your GitHub repo. Leave the defaults (they come from `vercel.json`): build command `npm run build`, output directory `dist`. Set Framework Preset to **Other** if asked.
-3. Click **Deploy**. Open the Vercel URL and sign in with the user from Step 6.
-4. Optional custom domain, for example `app.yourdomain.space`: in Vercel → Settings → Domains add it, then in Namecheap add `CNAME app → cname.vercel-dns.com.`
-
-Every `git push` redeploys the site. To update the API after a push: `cd /opt/mailroom && git pull && cd server && npm install --omit=dev && systemctl restart mailroom`.
+1. Sign in → **Generate**. Enter `alice` (or switch to *Name and surname*: Alice / Storm), keep **Add numbers** ticked, choose `10`, and click **Create mailboxes**.
+2. Watch the progress card. It takes roughly 1 to 3 seconds per mailbox, so 500 takes several minutes. You can close the tab and the server keeps going.
+3. Open **My Mailboxes** → click an address → send it an email from Gmail. It appears within about 2 minutes (or press **Check mail**).
 
 ---
 
-## Step 8: Try it
+## Updating the site later
 
-1. Sign in → **Generate** → enter `alice` (or switch to Name and surname: Alice / Storm), keep "Add numbers" ticked, choose `10`, click **Create mailboxes**.
-2. Watch the progress card. Roughly 1 to 3 seconds per mailbox, so 500 takes several minutes. You can close the tab; the server keeps going.
-3. Open **My Mailboxes** → click an address → send it an email from Gmail. It shows up within about 2 minutes (or press **Check mail**).
+Edit code on your computer, push to GitHub, then on the VPS:
+
+```bash
+bash /opt/mailroom/deploy/update.sh
+```
+
+This pulls the latest code, installs dependencies and restarts the app. Front-end changes only need a browser refresh after the pull.
 
 ---
 
 ## How it behaves
 
-- **Names:** a name like Alice Storm becomes `alicestorm`, `alice.storm`, `astorm`, `storm.alice`, and so on. With numbers on, it adds suffixes such as `astorm2323` or `alice.stormxu10`. Existing addresses are skipped automatically, so you always get the exact number you asked for.
-- **Without numbers**, only a few dozen variations exist per name. If you ask for more, you get a clear message instead of a partial batch.
-- **Incoming only:** each mailbox has SMTP sending switched off (`smtp_access=0`). If your Mailcow version ignores that flag, the API logs a warning. Check the mailbox's settings in Mailcow, or leave it, since outbound port 25 is blocked on Contabo anyway.
-- **Archive** only hides a mailbox from *My Mailboxes* (it moves to *Archived*). It keeps receiving mail. **Delete** removes the address and its mail permanently, and later mail to it bounces.
-- **Mass actions:** tick boxes, use "Select page", or "Select all N matching" to act on every mailbox in the current search.
-- **30-day cleanup:** every hour the server permanently deletes emails that were **read** more than 30 days ago, both from the app and from the mail server. Unread emails are never auto-deleted. Change it with `RETENTION_DAYS`.
-- **Mail sync:** the server checks every mailbox over IMAP every 2 minutes (`SYNC_INTERVAL_SECONDS`). For 1000+ mailboxes raise this to 300.
-- **Passwords:** each mailbox gets a random password, stored AES-256-encrypted. *Login details* on a mailbox shows it, so you can also use any mail app or Mailcow's SOGo webmail. *Export CSV* downloads them in bulk.
-- Attachments are not stored by the web app (they remain in the real mailbox until it is deleted).
+- **Names:** Alice Storm becomes `alicestorm`, `alice.storm`, `astorm`, `storm.alice`, and so on. With numbers on you also get `astorm2323` or `alice.stormxu10`. Addresses that already exist are skipped, so you get the exact count you asked for.
+- **Without numbers**, only a few dozen variations exist per name. Asking for more gives a clear message instead of a partial batch.
+- **Incoming only:** each mailbox has SMTP sending switched off (`smtp_access=0`). If your Mailcow version ignores that flag, the app logs a warning. Check one mailbox's settings in Mailcow, or leave it, since outbound port 25 is blocked on Contabo anyway.
+- **Archive** only hides a mailbox from *My Mailboxes* (it moves to *Archived*) and it keeps receiving mail. **Delete** removes the address and its mail permanently, and later mail to it bounces.
+- **Mass actions:** tick boxes, use *Select page*, or *Select all N matching* to act on every mailbox in the current search.
+- **30-day cleanup:** every hour the server permanently deletes emails that were **read** more than 30 days ago, from both the app and the mail server. Unread emails are never auto-deleted. Change it with `RETENTION_DAYS` in `.env`.
+- **Mail sync:** every mailbox is checked over IMAP every 2 minutes (`SYNC_INTERVAL_SECONDS`). For 1000+ mailboxes raise it to `300`.
+- **Passwords:** each mailbox gets a random password, stored encrypted. *Login details* shows it, so you can also use any mail app or Mailcow's webmail at `https://mail.afroraw.space/SOGo/`. *Export CSV* downloads them in bulk.
+- Attachments are not stored by the web app. They stay in the real mailbox until it is deleted.
+- The page loads Tailwind CSS and fonts from public CDNs, so the browser needs internet access.
 
 ---
 
@@ -226,44 +300,43 @@ Every `git push` redeploys the site. To update the API after a push: `cd /opt/ma
 
 | Problem | Fix |
 |---|---|
-| Generate says "Mailcow API HTTP 401/403" | API key wrong, or the VPS IP / `172.22.1.1` is missing from the API allow-list (Step 4). |
-| Stops after 10 mailboxes: "max mailboxes" | Raise **Max. possible mailboxes** and domain quota on the Mailcow domain. |
-| Stops with a quota error | Domain quota is too small for *count × MAILBOX_QUOTA_MB*. |
-| Password error | A stricter Mailcow password policy; relax it or tell me the rule and lengthen the generator. |
-| `api.` URL shows a certificate warning | `ADDITIONAL_SAN` missing, or the `api` A record isn't live yet. Fix, then restart `acme-mailcow`. |
-| Login works on the API but not on Vercel | `vercel.json` destination wrong, or `COOKIE_SECURE=false` while using HTTPS. |
-| Mail never appears | Check the MX record (`dig MX yourdomain.space`), ports 25/993 open, and `journalctl -u mailroom` for `[sync]` errors. |
-| 502 from `api.` | Service down (`systemctl status mailroom`) or the `ufw allow from 172.22.1.0/24 … 3000` rule is missing. |
+| Generate says "Mailcow API HTTP 401/403" | Wrong API key, or `VPS_IP` / `172.22.1.1` is missing from the API allow-list (Step 5B). |
+| Stops after 10 mailboxes | Raise **Max. possible mailboxes** and the domain quota in Mailcow (Step 5A). |
+| Stops with a quota error | Domain quota is smaller than *count × MAILBOX_QUOTA_MB*. |
+| Password error | Mailcow has a stricter password policy. Relax it under System → Configuration → Options. |
+| Certificate warning on app. | `ADDITIONAL_SAN` missing, or the `app` DNS record isn't live yet. Fix it, then `docker compose restart acme-mailcow nginx-mailcow`. |
+| 502 Bad Gateway | The app isn't running (`systemctl status mailroom`), or the `ufw allow from 172.22.1.0/24 … 3000` rule is missing. |
+| Sign-in works then logs you out | `COOKIE_SECURE=false` while using HTTPS (or `true` while using plain http locally). |
+| Mail never appears | Check the MX record (`nslookup -type=mx afroraw.space`), that ports 25 and 993 are open, and `journalctl -u mailroom -f` for `[sync]` errors. |
 | `npm install` fails on better-sqlite3 | `apt install build-essential python3`, then retry. |
 
 ---
 
-## Run it locally (optional)
+## Run it on your own computer (optional)
 
 ```bash
-npm install && npm run build            # builds Tailwind CSS into public/styles.css
-cd server && npm install && cp .env.example .env   # fill in .env, set COOKIE_SECURE=false and SERVE_FRONTEND=true
+cd server && npm install && cp .env.example .env
+# fill in .env and set COOKIE_SECURE=false
 node scripts/user.js me 'a-long-password'
-npm start                               # open http://localhost:3000
+npm start        # open http://localhost:3000
 ```
 
-The API needs a reachable Mailcow, so local testing only fully works against your real VPS.
+The app needs a reachable Mailcow to create mailboxes, so full testing only works against your real VPS.
 
 ---
 
 ## Security and responsible use
 
-- Keep the GitHub repo private, never commit `.env`, and use long, unique passwords. Sign-in is rate-limited and sessions are HttpOnly cookies. Back up `server/data/` and `ENCRYPTION_KEY`.
-- Email bodies are shown inside a sandboxed frame with remote content blocked, so tracking pixels and scripts do not run.
-- Only use this on a domain you own, for mail you are entitled to receive. Do not use bulk addresses to evade a service's sign-up limits or terms, and keep an `abuse@yourdomain.space` mailbox so complaints reach you.
+- Keep the GitHub repo private and never commit `.env`. Use long, unique passwords. Sign-in is rate-limited and sessions use HttpOnly cookies.
+- Back up `/opt/mailroom/server/data/` and your `ENCRYPTION_KEY`.
+- Email bodies display inside a sandboxed frame with remote content blocked, so tracking pixels and scripts don't run.
+- Only use this for a domain you own and mail you are entitled to receive. Don't use bulk addresses to get around other services' sign-up limits or terms, and keep an `abuse@afroraw.space` mailbox so complaints reach you.
 
 ## Project layout
 
 ```
-public/            index.html + app.js (the whole UI)
-src/input.css      Tailwind entry   ·   tailwind.config.js
-vercel.json        build settings + /api proxy to your VPS
-server/src/        Express API: auth, Mailcow client, name generator, IMAP sync, jobs, workers
+public/            the website: index.html + app.js
+server/src/        the Node.js app: login, Mailcow client, name generator, IMAP sync, jobs
 server/scripts/    user.js (create users / reset passwords)
-deploy/            systemd unit + Mailcow nginx snippet
+deploy/            mailroom.service (systemd), mailcow-app-nginx.conf, update.sh
 ```
