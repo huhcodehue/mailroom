@@ -17,9 +17,9 @@ if (encKey.length !== 32) throw new Error('ENCRYPTION_KEY must be 64 hex charact
 export const config = {
   port: num('PORT', 3000),
   host: process.env.HOST || '0.0.0.0',
-  trustProxy: num('TRUST_PROXY', 2),
+  trustProxy: num('TRUST_PROXY', 1),
   cookieSecure: process.env.COOKIE_SECURE !== 'false',
-  serveFrontend: process.env.SERVE_FRONTEND === 'true',
+  serveFrontend: process.env.SERVE_FRONTEND !== 'false',
   publicDir: path.resolve(__dirname, '../../public'),
   dbPath: process.env.DB_PATH || path.resolve(__dirname, '../data/mailroom.db'),
   sessionSecret: need('SESSION_SECRET'),
